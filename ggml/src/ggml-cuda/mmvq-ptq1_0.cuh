@@ -300,11 +300,16 @@ static constexpr __host__ __device__ int ptq1_0_pt_rows_per_item(const int ncols
 
 // The one-row tile is tuned on sm_86. Other devices keep the four-row baseline,
 // including Hopper when GGML_CUDA_BATCH_INVARIANT selects this planar path.
-static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const int cc) {
+// V14 experiment: keep the original non-gate tile; specialize selected gate columns.
+static constexpr __host__ int ptq1_0_pt_gate_rows(const int ncols_dst, const int rows, const bool has_gate) {
+    return has_gate && ((ncols_dst == 3 || ncols_dst == 4)) ? 2 : rows;
+}
+
+static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const int cc, const bool has_gate) {
     if (ncols_dst == 1 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == 860) {
         return PTQ1_0_PT_ROWS_1;
     }
-    return ptq1_0_pt_rows_per_item(ncols_dst);
+    return ptq1_0_pt_gate_rows(ncols_dst, ptq1_0_pt_rows_per_item(ncols_dst), has_gate);
 }
 
 // Bytes the launch requests: one fp32 partial per (column, row, K block + 1 pad) for the CTA,
@@ -538,13 +543,14 @@ static void mul_mat_vec_ptq1_0_pt_launch(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
     const bool has_gate   = fusion.gate != nullptr;
 
-    const int rows_per_cta = ptq1_0_pt_rows_per_cta(bpr, ncols, nrows_x, ROWS);
+    const int selected_rows = ptq1_0_pt_gate_rows(ncols, ROWS, has_gate);
+    const int rows_per_cta = ptq1_0_pt_rows_per_cta(bpr, ncols, nrows_x, selected_rows);
     const uint3 bpr_fd = init_fastdiv_values((uint32_t) bpr);
     const uint3 rpc_fd = init_fastdiv_values((uint32_t) rows_per_cta);
     const dim3 block_nums((nrows_x + rows_per_cta - 1) / rows_per_cta, 1, 1);
     const dim3 block_dims(PTQ1_0_PT_THREADS, 1, 1);
 
-    const size_t smem = ptq1_0_pt_smem_bytes(bpr, ncols, nrows_x, ROWS, has_gate);
+    const size_t smem = ptq1_0_pt_smem_bytes(bpr, ncols, nrows_x, selected_rows, has_gate);
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(block_nums, block_dims, smem, stream);
 
     // L2 prefetch of the next mat-vec's weights (hint from the node loop)
@@ -561,7 +567,7 @@ static void mul_mat_vec_ptq1_0_pt_launch(
     }
 
 #define PTQ1_0_PT_LAUNCH(FUS, GATE)                                                                                      \
-    ggml_cuda_kernel_launch(mul_mat_vec_ptq1_0_pt<ncols, ROWS, FUS, GATE>, lp,                                           \
+    ggml_cuda_kernel_launch(mul_mat_vec_ptq1_0_pt<ncols, ptq1_0_pt_gate_rows(ncols, ROWS, GATE), FUS, GATE>, lp,                                           \
         vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, rows_per_cta, bpr_fd, rpc_fd, \
         ggml_cuda_batch_invariant(), pf_ptr, pf_lines_per_cta, pf_ctas)
 
@@ -590,7 +596,7 @@ static bool mul_mat_vec_ptq1_0_pt_switch(
     }
     const int device = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[device].cc;
-    const int rows_per_item = ptq1_0_pt_rows_per_item_for_cc(ncols_dst, cc);
+    const int rows_per_item = ptq1_0_pt_rows_per_item_for_cc(ncols_dst, cc, fusion.gate != nullptr);
     const size_t smem = ptq1_0_pt_smem_bytes(ncols_x / QK_PTQ1_0, ncols_dst, nrows_x,
             rows_per_item, fusion.gate != nullptr);
     if (smem > ggml_cuda_info().devices[device].smpb) {
